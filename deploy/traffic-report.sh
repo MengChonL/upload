@@ -15,8 +15,13 @@ LOG_UFW="${LOG_UFW:-/var/log/ufw.log}"
 LOG_AUTH="${LOG_AUTH:-/var/log/auth.log}"
 SCAN_LINES=50000
 
-c_bold=$'\033[1m'; c_dim=$'\033[2m'; c_red=$'\033[31m'
-c_yellow=$'\033[33m'; c_green=$'\033[32m'; c_cyan=$'\033[36m'; c_off=$'\033[0m'
+# 輸出到終端才上色；被重導到檔案（例如每日排程）時保持純文字
+if [ -t 1 ]; then
+  c_bold=$'\033[1m'; c_dim=$'\033[2m'; c_red=$'\033[31m'
+  c_yellow=$'\033[33m'; c_green=$'\033[32m'; c_cyan=$'\033[36m'; c_off=$'\033[0m'
+else
+  c_bold=''; c_dim=''; c_red=''; c_yellow=''; c_green=''; c_cyan=''; c_off=''
+fi
 
 section() { printf '\n%s───── %s ─────%s\n' "$c_bold" "$1" "$c_off"; }
 note() { printf '  %s%s%s\n' "$c_dim" "$1" "$c_off"; }

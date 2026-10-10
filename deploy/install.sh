@@ -177,6 +177,19 @@ else
   die "服務啟動失敗，請看上面的訊息（journalctl -u $SVC_NAME -n 80）"
 fi
 
+# ---------------------------------------------------------------- 每日流量報告排程
+log "安裝每日流量報告排程"
+install -d -m 750 -o root -g root /var/log/imgdrop-reports
+install -m 644 "$APP_DIR/deploy/imgdrop-report.service" /etc/systemd/system/imgdrop-report.service
+install -m 644 "$APP_DIR/deploy/imgdrop-report.timer" /etc/systemd/system/imgdrop-report.timer
+systemctl daemon-reload
+if systemctl enable --now imgdrop-report.timer >/dev/null 2>&1; then
+  NEXT_RUN="$(systemctl list-timers imgdrop-report.timer --no-pager --no-legend 2>/dev/null | awk '{print $1" "$2" "$3}' | head -1)"
+  ok "已啟用（下次執行：${NEXT_RUN:-見 systemctl list-timers}）"
+else
+  warn "排程啟用失敗，但不影響主服務。可稍後手動執行：sudo bash $APP_DIR/deploy/daily-report.sh"
+fi
+
 # ---------------------------------------------------------------- 完成
 PORT_USED="$(grep -E '^PORT=' "$APP_DIR/.env" | cut -d= -f2 || echo 3000)"
 
@@ -212,6 +225,12 @@ cat <<EOF
 
  資料位置      ${DATA_DIR}
    （files/ 原圖、thumbs/ 縮圖、imgdrop.db 資料庫）
+
+ 每日流量報告
+   sudo bash $APP_DIR/deploy/traffic-report.sh     即時看一份
+   sudo bash $APP_DIR/deploy/daily-report.sh       立刻產生今天的
+   cat /var/log/imgdrop-reports/$(date +%F).txt    看今天的報告
+   sudo systemctl list-timers imgdrop-report.timer 看排程
 
  下一步（很重要）
    1. 到阿里雲控制台 → 安全組 → 放行 TCP ${PORT_USED} 埠（來源 0.0.0.0/0）

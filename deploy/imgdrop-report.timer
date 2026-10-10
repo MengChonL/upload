@@ -1,0 +1,14 @@
+[Unit]
+Description=每天產生 imgdrop 流量報告
+Documentation=file:///opt/imgdrop/README.md
+
+[Timer]
+# 每天早上 8 點左右（系統時區）。加隨機延遲避免與其他排程撞在一起。
+OnCalendar=*-*-* 08:00:00
+RandomizedDelaySec=30m
+# 如果伺服器當時關機，開機後補跑一次
+Persistent=true
+Unit=imgdrop-report.service
+
+[Install]
+WantedBy=timers.target
