@@ -27,6 +27,24 @@ section() { printf '\n%s───── %s ─────%s\n' "$c_bold" "$1" "
 note() { printf '  %s%s%s\n' "$c_dim" "$1" "$c_off"; }
 warn() { printf '  %s⚠ %s%s\n' "$c_yellow" "$1" "$c_off"; }
 
+# 日誌時間戳有兩種格式：
+#   傳統 syslog : "Oct 10 10:00:01 host kernel: ..."
+#   ISO8601     : "2026-12-06T00:03:44.581978+08:00 host kernel: ..."
+# 從一行日誌取出可讀時間，兩種都處理。
+log_time() {
+  local line first
+  read -r line || true
+  first=$(printf '%s' "$line" | awk '{print $1}')
+  case "$first" in
+    [0-9][0-9][0-9][0-9]-*)
+      printf '%s' "$first" | sed 's/T/ /; s/\.[0-9]*//; s/[+-][0-9][0-9]:[0-9][0-9]$//'
+      ;;
+    *)
+      printf '%s' "$line" | awk '{print $1" "$2" "$3}'
+      ;;
+  esac
+}
+
 printf '%s════════════════════════════════════════════════════════%s\n' "$c_cyan" "$c_off"
 printf '%s imgdrop 流量與異常偵測報告%s\n' "$c_bold" "$c_off"
 printf ' 主機：%s   時間：%s\n' "$(hostname)" "$(date '+%F %T %Z')"
@@ -66,11 +84,11 @@ elif ! grep -q "UFW BLOCK" "$LOG_UFW" 2>/dev/null; then
   note "  封包根本到不了你的伺服器，所以 ufw 看不到——安全組那層才是第一道。"
   note "  真正到達 ufw 才被擋的，會出現在這裡。）"
 else
-  TOTAL=$(grep -c "UFW BLOCK" "$LOG_UFW" 2>/dev/null || echo 0)
+  TOTAL=$(grep -c "UFW BLOCK" "$LOG_UFW" 2>/dev/null || true); TOTAL=${TOTAL:-0}
   printf '  總封鎖次數：%s%s%s\n' "$c_red" "$TOTAL" "$c_off"
   printf '  記錄期間：%s → %s\n' \
-    "$(grep 'UFW BLOCK' "$LOG_UFW" | head -1 | awk '{print $1" "$2" "$3}')" \
-    "$(grep 'UFW BLOCK' "$LOG_UFW" | tail -1 | awk '{print $1" "$2" "$3}')"
+    "$(grep 'UFW BLOCK' "$LOG_UFW" | head -1 | log_time)" \
+    "$(grep 'UFW BLOCK' "$LOG_UFW" | tail -1 | log_time)"
 
   printf '\n  %s被封鎖的來源 IP（Top 15）%s\n' "$c_bold" "$c_off"
   grep "UFW BLOCK" "$LOG_UFW" | grep -o 'SRC=[0-9.]*' | cut -d= -f2 2>/dev/null \
@@ -106,10 +124,10 @@ else
     | awk '{printf "    %6d 次  %s\n", $1, $2}'
 
   printf '\n  %s%s掃描探測（駭客在找漏洞的典型路徑）%s\n' "$c_bold" "$c_red" "$c_off"
-  HITS=$(printf '%s' "$TAIL" | grep -icE '/(\.env|\.git|wp-admin|wp-login|xmlrpc\.php|phpmyadmin|adminer|\.well-known/security|vendor/phpunit|actuator|config\.json|\.aws|\.ssh|shell|eval|\.php)' || true)
+  HITS=$(printf '%s' "$TAIL" | grep -icE '/(\.env|\.git|wp-admin|wp-login|xmlrpc\.php|phpmyadmin|adminer|\.well-known/security|vendor/phpunit|actuator|config\.json|\.aws|\.ssh|shell|eval|\.php)|boaform|HNAP1|GponForm|setup\.cgi|cgi-bin/luci' || true)
   if [ "${HITS:-0}" -gt 0 ]; then
     warn "偵測到 ${HITS} 筆典型漏洞掃描請求"
-    printf '%s' "$TAIL" | grep -iE '/(\.env|\.git|wp-admin|wp-login|xmlrpc\.php|phpmyadmin|adminer|actuator|\.aws|\.ssh)' \
+    printf '%s' "$TAIL" | grep -iE '/(\.env|\.git|wp-admin|wp-login|xmlrpc\.php|phpmyadmin|adminer|actuator|\.aws|\.ssh)|boaform|HNAP1|GponForm|setup\.cgi' \
       | awk '{print $1}' | sort | uniq -c | sort -rn | head -8 \
       | awk '{printf "      %5d 次  %s\n", $1, $2}'
     printf '    範例：\n'
@@ -151,12 +169,13 @@ if systemctl is-active --quiet imgdrop 2>/dev/null; then
   journalctl -u imgdrop --no-pager -n 500 2>/dev/null \
     | grep -E '\[imgdrop\]' | tail -12 | sed 's/^/    /' || note "（沒有紀錄）"
 
-  printf '\n  上傳總數（依日誌）：%s\n' \
-    "$(journalctl -u imgdrop --no-pager 2>/dev/null | grep -c '上傳 ' || echo 0)"
-  printf '  刪除總數（依日誌）：%s\n' \
-    "$(journalctl -u imgdrop --no-pager 2>/dev/null | grep -c '刪除 ' || echo 0)"
-  printf '  被清理的過期圖片：%s\n' \
-    "$(journalctl -u imgdrop --no-pager 2>/dev/null | grep -c '已清理' || echo 0)"
+  JOURNAL="$(journalctl -u imgdrop --no-pager 2>/dev/null)"
+  UP_N=$(printf '%s' "$JOURNAL" | grep -c '上傳 ' || true)
+  DEL_N=$(printf '%s' "$JOURNAL" | grep -c '刪除 ' || true)
+  CLR_N=$(printf '%s' "$JOURNAL" | grep -c '已清理' || true)
+  printf '\n  上傳總數（依日誌）：%s\n' "${UP_N:-0}"
+  printf '  刪除總數（依日誌）：%s\n' "${DEL_N:-0}"
+  printf '  被清理的過期圖片：%s\n' "${CLR_N:-0}"
 
   printf '\n  目前用量：\n'
   if [ -f /var/lib/imgdrop/imgdrop.db ]; then
@@ -204,7 +223,7 @@ fi
 section "6. 其他值得看的紀錄"
 
 if [ -f "$LOG_AUTH" ]; then
-  FAILS=$(grep -c "Failed password" "$LOG_AUTH" 2>/dev/null || echo 0)
+  FAILS=$(grep -c "Failed password" "$LOG_AUTH" 2>/dev/null || true); FAILS=${FAILS:-0}
   printf '  SSH 登入失敗次數：%s%s%s\n' "$([ "${FAILS:-0}" -gt 0 ] && echo "$c_red")" "$FAILS" "$c_off"
   if [ "${FAILS:-0}" -gt 0 ]; then
     grep "Failed password" "$LOG_AUTH" 2>/dev/null | grep -o 'from [0-9.]*' | cut -d' ' -f2 \
