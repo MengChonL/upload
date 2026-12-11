@@ -67,10 +67,12 @@
       <div class="dz-actions">
         <button type="button" class="primary" id="pickBtn">選擇圖片</button>
         <button type="button" class="secondary" id="cameraBtn">拍照</button>
+        <button type="button" class="secondary" id="videoBtn">錄影</button>
       </div>
       <p class="hint" id="limitHint"></p>
-      <input id="fileInput" type="file" accept="image/*" multiple hidden>
+      <input id="fileInput" type="file" accept="image/*,video/*" multiple hidden>
       <input id="cameraInput" type="file" accept="image/*" capture="environment" hidden>
+      <input id="videoInput" type="file" accept="video/*" capture="environment" hidden>
     </div>
 
     <div class="queue-head" id="queueHead" hidden>
@@ -122,6 +124,7 @@
   <div class="lb-stage" id="lbStage">
     <div class="spinner" id="lbSpinner"></div>
     <img id="lbImg" alt="">
+    <video id="lbVideo" controls playsinline preload="metadata" hidden></video>
   </div>
   <div class="lb-actions">
     <a class="secondary" id="lbDownload" download>下載</a>

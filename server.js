@@ -52,6 +52,7 @@ const ALLOWED_EXPIRE_HOURS = (process.env.ALLOWED_EXPIRE_HOURS || '1,6,24,72,168
   .sort((a, b) => a - b);
 
 const MAX_FILE_BYTES = intEnv('MAX_FILE_BYTES', 20 * 1024 * 1024); // 20 MB
+const MAX_VIDEO_BYTES = intEnv('MAX_VIDEO_BYTES', 100 * 1024 * 1024); // 100 MB
 const MAX_THUMB_BYTES = intEnv('MAX_THUMB_BYTES', 1024 * 1024); // 1 MB
 const MAX_TOTAL_BYTES = intEnv('MAX_TOTAL_BYTES', 2 * 1024 * 1024 * 1024); // 2 GB 磁碟配額
 const MAX_PHOTOS = intEnv('MAX_PHOTOS', 20000);
@@ -476,6 +477,27 @@ function sniffImage(buf) {
     if (['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand)) {
       return { mime: 'image/heic', ext: '.heic', unsupported: 'HEIC' };
     }
+    // 以下都是 MP4 家族（ISO Base Media File Format）：
+    //   qt   → QuickTime (.mov)，iPhone 常見
+    //   3g*  → 3GPP
+    //   其他 → isom / iso2 / mp41 / mp42 / avc1 / M4V / dash …
+    if (brand === 'qt  ') return { mime: 'video/quicktime', ext: '.mov' };
+    if (brand.startsWith('3g')) return { mime: 'video/3gpp', ext: '.3gp' };
+    return { mime: 'video/mp4', ext: '.mp4' };
+  }
+
+  // WebM / Matroska：EBML 標頭 1A 45 DF A3
+  if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return { mime: 'video/webm', ext: '.webm' };
+  }
+
+  // AVI：RIFF....AVI␠
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('latin1') === 'RIFF' &&
+    buf.subarray(8, 12).toString('latin1') === 'AVI '
+  ) {
+    return { mime: 'video/x-msvideo', ext: '.avi' };
   }
   if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
     return { mime: 'image/bmp', ext: '.bmp' };
@@ -622,6 +644,7 @@ function photoToJson(row, deviceHash) {
     size: row.size,
     thumbSize: row.thumb_size,
     hasThumb: !!row.has_thumb,
+    isVideo: row.mime.startsWith('video/'),
     name: row.orig_name || null,
     url: `/i/${row.id}`,
     thumbUrl: `/t/${row.id}`,
@@ -641,18 +664,19 @@ function apiConfig() {
     maxExpireHours: MAX_EXPIRE_HOURS,
     allowedExpireHours: ALLOWED_EXPIRE_HOURS,
     maxFileBytes: MAX_FILE_BYTES,
+    maxVideoBytes: MAX_VIDEO_BYTES,
     maxThumbBytes: MAX_THUMB_BYTES,
     deleteCodeLength: CODE_LENGTH,
   };
 }
 
 /** 把 raw body 寫入暫存檔，同時限制大小並讀取開頭 bytes 判斷型別。 */
-async function saveUploadToTmp(req, id) {
+async function saveUploadToTmp(req, id, limitBytes = MAX_FILE_BYTES) {
   const tmpFile = path.join(TMP_DIR, `${id}.part`);
   const out = fs.createWriteStream(tmpFile, { flags: 'wx', mode: 0o640 });
   // 超過上限後不再寫檔，但繼續把剩餘資料讀掉（有硬上限），
   // 這樣才能送出乾淨的 413 而不是直接斷線。
-  const HARD_DRAIN_LIMIT = MAX_FILE_BYTES * 2;
+  const HARD_DRAIN_LIMIT = limitBytes * 2;
   let size = 0;
   let drained = 0;
   let over = false;
@@ -669,7 +693,7 @@ async function saveUploadToTmp(req, id) {
         head = Buffer.concat([head, chunk.subarray(0, 32 - head.length)]);
       }
       size += chunk.length;
-      if (size > MAX_FILE_BYTES) {
+      if (size > limitBytes) {
         over = true;
         continue;
       }
@@ -686,7 +710,7 @@ async function saveUploadToTmp(req, id) {
   if (failed || over) {
     await removeQuietly(tmpFile);
     if (failed) throw failed;
-    throw new HttpError(413, `檔案太大（上限 ${fmtBytes(MAX_FILE_BYTES)}）`);
+    throw new HttpError(413, `檔案太大（上限 ${fmtBytes(limitBytes)}）`);
   }
   if (size === 0) {
     await removeQuietly(tmpFile);
@@ -711,25 +735,44 @@ async function handleUpload(req, res) {
     throw new HttpError(403, '上傳碼不正確');
   }
 
+  // 讀檔階段還不知道是圖片還是影片，先用兩者中較大的上限；
+  // 等嗅探出真實類型後，再套用該類型各自的限制。
+  const absMax = Math.max(MAX_FILE_BYTES, MAX_VIDEO_BYTES);
   const declared = Number.parseInt(headerValue(req, 'content-length'), 10);
-  if (Number.isFinite(declared) && declared > MAX_FILE_BYTES) {
+  if (Number.isFinite(declared) && declared > absMax) {
     await drain(req);
-    throw new HttpError(413, `檔案太大（上限 ${fmtBytes(MAX_FILE_BYTES)}）`);
+    throw new HttpError(
+      413,
+      `檔案太大（圖片上限 ${fmtBytes(MAX_FILE_BYTES)}，影片上限 ${fmtBytes(MAX_VIDEO_BYTES)}）`
+    );
   }
 
   await ensureCapacity(Math.max(0, declared || 0));
 
   const id = randomId();
-  const { tmpFile, size, head } = await saveUploadToTmp(req, id);
+  const { tmpFile, size, head } = await saveUploadToTmp(req, id, absMax);
 
   const kind = sniffImage(head);
   if (!kind) {
     await removeQuietly(tmpFile);
-    throw new HttpError(415, '這不是支援的圖片格式（只接受 JPEG / PNG / GIF / WebP / AVIF / BMP）');
+    throw new HttpError(
+      415,
+      '這不是支援的格式（圖片：JPEG/PNG/GIF/WebP/AVIF/BMP；影片：MP4/MOV/WebM/AVI）'
+    );
   }
   if (kind.unsupported) {
     await removeQuietly(tmpFile);
     throw new HttpError(415, '不支援 HEIC 格式，請在手機上開啟「壓縮後上傳」再試');
+  }
+
+  const isVideo = kind.mime.startsWith('video/');
+  const typeLimit = isVideo ? MAX_VIDEO_BYTES : MAX_FILE_BYTES;
+  if (size > typeLimit) {
+    await removeQuietly(tmpFile);
+    throw new HttpError(
+      413,
+      isVideo ? `影片太大（上限 ${fmtBytes(MAX_VIDEO_BYTES)}）` : `圖片太大（上限 ${fmtBytes(MAX_FILE_BYTES)}）`
+    );
   }
 
   // 過期時間
@@ -976,12 +1019,55 @@ async function serveImage(req, res, id, mode) {
     return;
   }
 
-  res.writeHead(200, headers);
+  // ---- HTTP Range（斷點續傳 / 影片分段）----
+  // 只需要 "bytes=start-end" 這一種形式。支援單一區間，不支援 multipart。
+  // 有了它，下載中斷可以續傳，瀏覽器也能只抓影片的前一小段做預覽。
+  headers['Accept-Ranges'] = 'bytes';
+  let start = 0;
+  let end = st.size - 1;
+  let partial = false;
+
+  const rangeHeader = headerValue(req, 'range');
+  if (rangeHeader) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (m && (m[1] || m[2])) {
+      if (m[1]) {
+        start = Number.parseInt(m[1], 10);
+        end = m[2] ? Number.parseInt(m[2], 10) : st.size - 1;
+      } else {
+        // "bytes=-500" = 最後 500 bytes
+        const suffix = Number.parseInt(m[2], 10);
+        start = Math.max(0, st.size - suffix);
+        end = st.size - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= st.size) {
+        res.writeHead(416, {
+          ...SECURITY_HEADERS,
+          'Content-Range': `bytes */${st.size}`,
+          'Accept-Ranges': 'bytes',
+        });
+        res.end();
+        return;
+      }
+      end = Math.min(end, st.size - 1);
+      partial = true;
+    }
+  }
+
+  if (partial) {
+    headers['Content-Range'] = `bytes ${start}-${end}/${st.size}`;
+    headers['Content-Length'] = end - start + 1;
+    res.writeHead(206, headers);
+  } else {
+    res.writeHead(200, headers);
+  }
+
   if (req.method === 'HEAD') {
     res.end();
     return;
   }
-  const stream = fs.createReadStream(file);
+
+  const stream = fs.createReadStream(file, partial ? { start, end } : undefined);
   stream.on('error', () => res.destroy());
   stream.pipe(res);
 }

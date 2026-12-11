@@ -272,10 +272,82 @@ function renameExt(name, mime) {
 }
 
 const HEIC_RE = /\.(heic|heif)$/i;
+const VIDEO_RE = /^video\//i;
+const VIDEO_EXT_RE = /\.(mp4|m4v|mov|webm|avi|3gp)$/i;
+
+function isVideoFile(file) {
+  return VIDEO_RE.test(file.type || '') || VIDEO_EXT_RE.test(file.name || '');
+}
+
+/**
+ * 從影片抽一格當封面（相簿縮圖 / 下載預覽用）。
+ * 瀏覽器端用 <video> + canvas 就夠，不需要伺服器裝 ffmpeg。
+ */
+function captureVideoPoster(file, maxDim = THUMB_DIM) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    let done = false;
+
+    const finish = async () => {
+      if (done) return;
+      done = true;
+      try {
+        const w0 = video.videoWidth;
+        const h0 = video.videoHeight;
+        if (!w0 || !h0) return resolve(null);
+        const scale = Math.min(1, maxDim / Math.max(w0, h0));
+        const w = Math.max(1, Math.round(w0 * scale));
+        const h = Math.max(1, Math.round(h0 * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return resolve(null);
+        ctx.drawImage(video, 0, 0, w, h);
+        resolve(await canvasToBlob(canvas, 'image/jpeg', THUMB_QUALITY));
+      } catch {
+        resolve(null);
+      } finally {
+        URL.revokeObjectURL(url);
+        video.removeAttribute('src');
+        video.load();
+      }
+    };
+
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    video.onloadedmetadata = () => {
+      // 挑 1 秒處或影片 10% 處，避免抽到全黑的開頭
+      try {
+        video.currentTime = Math.min(1, (video.duration || 1) * 0.1);
+      } catch {
+        finish();
+      }
+    };
+    video.onseeked = finish;
+    video.onloadeddata = () => {
+      // 有些格式不會觸發 seeked，保險起見再試一次
+      setTimeout(finish, 600);
+    };
+    video.onerror = () => finish();
+    setTimeout(finish, 4000); // 整體逾時保護
+
+    video.src = url;
+  });
+}
 
 /** 準備要上傳的 blob：可選壓縮，並順便產生縮圖。 */
 async function prepareUpload(file, compress) {
   const raw = { blob: file, mime: file.type || 'application/octet-stream', name: file.name || 'photo' };
+
+  // 影片：不做 canvas 壓縮（canvas 只能處理單張影格），直接原檔上傳，
+  // 另外抽一格當相簿封面。
+  if (isVideoFile(file)) {
+    const poster = await captureVideoPoster(file);
+    return { main: raw, thumb: poster, note: '影片（原檔）' };
+  }
 
   if (!compress) {
     if (HEIC_RE.test(file.name) || /heic|heif/i.test(file.type)) {
@@ -486,8 +558,8 @@ function enqueue(files) {
   }
   const images = Array.from(files).filter((f) => f.size > 0);
   if (!images.length) return;
-  if (!images.some((f) => /^image\//.test(f.type) || HEIC_RE.test(f.name))) {
-    toast('請選擇圖片檔案', 'err');
+  if (!images.some((f) => /^image\//.test(f.type) || isVideoFile(f) || HEIC_RE.test(f.name))) {
+    toast('請選擇圖片或影片檔案', 'err');
     return;
   }
 
@@ -575,6 +647,7 @@ async function runUpload(item) {
 // ===================== 相簿 =====================
 function photoTile(photo) {
   const tile = el('div', 'tile');
+  const isVideo = !!(photo.isVideo || (photo.mime || '').startsWith('video/'));
   const img = el('img');
   img.loading = 'lazy';
   img.decoding = 'async';
@@ -582,8 +655,19 @@ function photoTile(photo) {
   img.src = photo.thumbUrl;
   img.addEventListener('click', () => openLightbox(photo));
   img.addEventListener('error', () => {
-    tile.remove();
+    // 影片沒有封面時，不要把整個 tile 刪掉
+    if (isVideo) {
+      img.remove();
+      tile.prepend(el('div', 'tile-video-fallback', '🎬'));
+    } else {
+      tile.remove();
+    }
   });
+
+  if (isVideo) {
+    tile.classList.add('is-video');
+    tile.append(el('span', 'tile-play', '▶'));
+  }
 
   const bar = el('div', 'tile-bar');
   bar.append(el('span', '', humanTime(photo.expiresAt)));
@@ -659,10 +743,16 @@ function openLightbox(photo) {
   state.lb = { id: photo.id, photo };
   const lb = $('#lightbox');
   const img = $('#lbImg');
+  const vid = $('#lbVideo');
   const spinner = $('#lbSpinner');
+  const isVideo = !!(photo.isVideo || (photo.mime || '').startsWith('video/'));
 
   img.style.display = 'none';
   img.removeAttribute('src');
+  vid.hidden = true;
+  vid.pause();
+  vid.removeAttribute('src');
+  vid.load();
   spinner.hidden = false;
   lb.hidden = false;
   document.body.style.overflow = 'hidden';
@@ -670,6 +760,23 @@ function openLightbox(photo) {
   $('#lbMeta').textContent = `${photo.name || photo.id} · ${humanSize(photo.size)} · ${humanTime(photo.expiresAt)}`;
   $('#lbDownload').href = photo.downloadUrl || `/d/${photo.id}`;
   $('#lbDelete').hidden = false;
+
+  if (isVideo) {
+    // 影片：瀏覽器能解碼就直接播；不能（例如 iPhone 的 HEVC）就提示下載。
+    // 你的對外頻寬只有 3 Mbps，長影片建議直接下載。
+    vid.hidden = false;
+    if (photo.thumbUrl) vid.poster = photo.thumbUrl;
+    vid.onloadeddata = () => {
+      spinner.hidden = true;
+    };
+    vid.onerror = () => {
+      spinner.hidden = true;
+      vid.hidden = true;
+      $('#lbMeta').textContent = `${photo.name || photo.id} · ${humanSize(photo.size)} · 此格式無法在瀏覽器直接播放，請按「下載」`;
+    };
+    vid.src = photo.url || `/i/${photo.id}`;
+    return;
+  }
 
   img.onload = () => {
     spinner.hidden = true;
@@ -685,6 +792,10 @@ function openLightbox(photo) {
 function closeLightbox() {
   $('#lightbox').hidden = true;
   $('#lbImg').removeAttribute('src');
+  const vid = $('#lbVideo');
+  vid.pause();
+  vid.hidden = true;
+  vid.removeAttribute('src');
   document.body.style.overflow = '';
 }
 
@@ -790,7 +901,10 @@ async function init() {
 
   if (lsGet(LS.compress, '1') === '0') $('#compress').checked = false;
 
-  $('#limitHint').textContent = `單張上限 ${humanSize(config.maxFileBytes || 20971520)} · 到期自動刪除`;
+  $('#limitHint').textContent =
+    `圖片上限 ${humanSize(config.maxFileBytes || 20971520)}` +
+    (config.maxVideoBytes ? ` · 影片上限 ${humanSize(config.maxVideoBytes)}` : '') +
+    ' · 到期自動刪除';
 
   // 共用相簿分頁
   $('.tab[data-tab="all"]').hidden = !config.publicGallery;
@@ -802,11 +916,16 @@ async function init() {
 
   $('#pickBtn').addEventListener('click', () => $('#fileInput').click());
   $('#cameraBtn').addEventListener('click', () => $('#cameraInput').click());
+  $('#videoBtn').addEventListener('click', () => $('#videoInput').click());
   $('#fileInput').addEventListener('change', (e) => {
     enqueue(e.target.files);
     e.target.value = '';
   });
   $('#cameraInput').addEventListener('change', (e) => {
+    enqueue(e.target.files);
+    e.target.value = '';
+  });
+  $('#videoInput').addEventListener('change', (e) => {
     enqueue(e.target.files);
     e.target.value = '';
   });

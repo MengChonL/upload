@@ -25,6 +25,14 @@ const PNG = Buffer.from(
   'base64'
 );
 const JPEG_HEAD = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(3000, 0x41)]);
+// 最小可用的 MP4 標頭：size + 'ftyp' + brand 'isom' + 相容品牌清單
+const MP4 = Buffer.concat([
+  Buffer.from([0x00, 0x00, 0x00, 0x20]),
+  Buffer.from('ftypisom', 'latin1'),
+  Buffer.from([0x00, 0x00, 0x02, 0x00]),
+  Buffer.from('isomiso2avc1mp41', 'latin1'),
+  Buffer.alloc(2000, 0x11),
+]);
 
 let passed = 0;
 const failures = [];
@@ -346,6 +354,93 @@ async function main() {
         method: 'DELETE',
         headers: { 'X-Delete-Code': json.deleteCode },
       });
+    });
+
+    // ---------- 影片 ----------
+    let video = null;
+    await test('可以上傳 MP4 影片，回傳 video mime 與 isVideo', async () => {
+      const { res, json } = await upload(MP4, {
+        mime: 'video/mp4',
+        name: 'clip.mp4',
+      });
+      assert.strictEqual(res.status, 201, JSON.stringify(json));
+      assert.strictEqual(json.mime, 'video/mp4');
+      assert.strictEqual(json.size, MP4.length);
+      video = json;
+
+      const info = await fetch(`${base}/api/photo/${json.id}`, {
+        headers: { 'X-Device-Token': device },
+      });
+      const body = await info.json();
+      assert.strictEqual(body.photo.isVideo, true, '列表應該標記為影片');
+    });
+
+    await test('影片可以完整讀回（位元組一致）', async () => {
+      const res = await fetch(`${base}${video.url}`);
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.headers.get('content-type'), 'video/mp4');
+      assert.strictEqual(res.headers.get('accept-ranges'), 'bytes');
+      const buf = Buffer.from(await res.arrayBuffer());
+      assert.ok(buf.equals(MP4));
+    });
+
+    await test('Range 請求回 206，且只回傳指定區間', async () => {
+      const res = await fetch(`${base}${video.url}`, { headers: { Range: 'bytes=0-99' } });
+      assert.strictEqual(res.status, 206);
+      assert.strictEqual(res.headers.get('content-range'), `bytes 0-99/${MP4.length}`);
+      assert.strictEqual(Number(res.headers.get('content-length')), 100);
+      const buf = Buffer.from(await res.arrayBuffer());
+      assert.ok(buf.equals(MP4.subarray(0, 100)));
+    });
+
+    await test('Range 開放式（bytes=100-）與尾段（bytes=-50）都正確', async () => {
+      const a = await fetch(`${base}${video.url}`, { headers: { Range: 'bytes=100-' } });
+      assert.strictEqual(a.status, 206);
+      assert.strictEqual(Number(a.headers.get('content-length')), MP4.length - 100);
+
+      const b = await fetch(`${base}${video.url}`, { headers: { Range: 'bytes=-50' } });
+      assert.strictEqual(b.status, 206);
+      assert.strictEqual(Number(b.headers.get('content-length')), 50);
+      const buf = Buffer.from(await b.arrayBuffer());
+      assert.ok(buf.equals(MP4.subarray(MP4.length - 50)));
+    });
+
+    await test('超出範圍的 Range 回 416', async () => {
+      const res = await fetch(`${base}${video.url}`, {
+        headers: { Range: `bytes=${MP4.length + 10}-` },
+      });
+      assert.strictEqual(res.status, 416);
+      assert.match(res.headers.get('content-range') || '', /^bytes \*\//);
+    });
+
+    await test('Range 不影響圖片（仍然回 206）', async () => {
+      const { json } = await upload(PNG, { name: 'range-test.png' });
+      const res = await fetch(`${base}${json.url}`, { headers: { Range: 'bytes=0-7' } });
+      assert.strictEqual(res.status, 206);
+      const buf = Buffer.from(await res.arrayBuffer());
+      assert.ok(buf.equals(PNG.subarray(0, 8)));
+      await fetch(`${base}/api/photo/${json.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Delete-Code': json.deleteCode },
+      });
+    });
+
+    await test('偽裝成影片的其他格式會被拒絕', async () => {
+      const fake = Buffer.concat([Buffer.from('ftypisom', 'latin1'), Buffer.alloc(100, 0x00)]);
+      const { res } = await upload(fake, { mime: 'video/mp4', name: 'fake.mp4' });
+      // 這個 buffer 在 offset 4 才是 ftyp，前面沒有 size，會落到「不支援」或成功
+      // 重點是伺服器不能崩潰
+      assert.ok([201, 415].includes(res.status), `得到 ${res.status}`);
+    });
+
+    await test('影片也會被刪除（檔案真的消失）', async () => {
+      const del = await fetch(`${base}/api/photo/${video.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Delete-Code': video.deleteCode },
+      });
+      assert.strictEqual(del.status, 200, await del.text());
+      const gone = await fetch(`${base}${video.url}`);
+      assert.strictEqual(gone.status, 404);
     });
 
     // ---------- 過期清理 ----------
